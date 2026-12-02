@@ -98,9 +98,9 @@ tables from it.
 
 ## Memory guard and failures
 
-Accordion's memory grows linearly with `k`, because the folding prover
-materialises a number of copies of the circuit trace proportional to `k`.
-k-Plonk's memory does not depend on `k`.
+Accordion's memory grows linearly with `k`, because the folding prover holds
+the traces of all `k` instances at once. k-Plonk's memory does not depend on
+`k`.
 
 When a run's memory exceeds the limit, the script kills it before the machine
 starts swapping and reports `OOM (> X GiB)` in the table. It then skips larger
@@ -133,7 +133,12 @@ region.
 - **Prover**: wall-clock time of `ProtogalaxyProver::fold` (Accordion), or of
   `k` sequential `prove` calls (k-Plonk). The provers are internally parallel,
   so the calls are not run concurrently. Circuit synthesis (witness
-  generation) is included.
+  generation) is included. One asymmetry: synthesis is single-threaded, and
+  the Accordion prover overlaps it with the multi-threaded work, synthesizing
+  the circuit of one instance while the commitments of the previous one are
+  computed. The k-Plonk `prove` calls do not overlap in this way. Set
+  `PG_NO_PIPELINE=1` to make the Accordion prover synthesize and commit one
+  after the other as well.
 - **Verifier**: `ProtogalaxyVerifier::fold` plus the KZG check of the guard it
   returns (Accordion), or one batched verification of the `k` PLONK proofs
   with `batch_verify` (k-Plonk): each proof is parsed and reduced to a KZG

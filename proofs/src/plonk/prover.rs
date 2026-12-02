@@ -61,16 +61,23 @@ where
 /// Lagrange form so that folding can use them directly without an extra FFT.
 pub(crate) struct RawTrace<F: PrimeField> {
     pub(crate) advice_lagrange: Vec<Polynomial<F, LagrangeCoeff>>,
-    pub(crate) instance_polys: Vec<Polynomial<F, Coeff>>,
     pub(crate) instance_values: Vec<Polynomial<F, LagrangeCoeff>>,
-    pub(crate) lookups: Vec<logup::prover::Committed<F>>,
+    pub(crate) lookups: Vec<RawLookup<F>>,
     pub(crate) trashcans: Vec<trash::prover::Committed<F>>,
-    pub(crate) permutations: permutation::prover::Committed<F>,
+    /// Permutation product polynomials, one per set.
+    pub(crate) permutations: Vec<Polynomial<F, LagrangeCoeff>>,
     pub(crate) beta: F,
     pub(crate) gamma: F,
     pub(crate) theta: Vec<F>,
     pub(crate) trash_challenge: F,
     pub(crate) y: Vec<F>,
+}
+
+/// The polynomials of one lookup argument of a [`RawTrace`], in Lagrange form.
+pub(crate) struct RawLookup<F: PrimeField> {
+    pub(crate) multiplicities: Polynomial<F, LagrangeCoeff>,
+    pub(crate) helper_polys: Vec<Polynomial<F, LagrangeCoeff>>,
+    pub(crate) aggregator_poly: Polynomial<F, LagrangeCoeff>,
 }
 
 /// This computes a proof trace for the provided `circuit` when given the
@@ -79,8 +86,9 @@ pub(crate) struct RawTrace<F: PrimeField> {
 /// are zero-padded internally.
 ///
 /// The trace can then be used to finalise the proof.
-/// Like [`compute_trace`] but returns advice polynomials in Lagrange form,
-/// avoiding the `lagrange_to_coeff` FFT. Used by the protogalaxy folding prover.
+/// Like [`compute_trace`] but returns every polynomial in Lagrange form, the
+/// form in which the prover computes and commits to them, without the
+/// `lagrange_to_coeff` FFTs. Used by the protogalaxy folding prover.
 pub(crate) fn compute_raw_trace<
     F,
     CS: PolynomialCommitmentScheme<F>,
@@ -90,6 +98,54 @@ pub(crate) fn compute_raw_trace<
     params: &CS::Parameters,
     pk: &ProvingKey<F, CS>,
     circuit: &ConcreteCircuit,
+    #[cfg(feature = "committed-instances")] nb_committed_instances: usize,
+    instances: &[&[F]],
+    transcript: &mut T,
+    rng: impl RngCore + CryptoRng,
+) -> Result<RawTrace<F>, Error>
+where
+    CS::Commitment: Hashable<T::Hash>,
+    F: WithSmallOrderMulGroup<3>
+        + Sampleable<T::Hash>
+        + Hashable<T::Hash>
+        + Hash
+        + Ord
+        + FromUniformBytes<64>,
+{
+    #[cfg(not(feature = "committed-instances"))]
+    let nb_committed_instances: usize = 0;
+
+    if instances.len() != pk.vk.cs.num_instance_columns || instances.len() < nb_committed_instances
+    {
+        return Err(Error::InvalidInstances);
+    }
+
+    // The witness depends on neither the transcript nor the randomness.
+    let witness = synthesize_advice(pk, circuit, instances)?;
+
+    compute_raw_trace_from_witness(
+        params,
+        pk,
+        witness,
+        #[cfg(feature = "committed-instances")]
+        nb_committed_instances,
+        instances,
+        transcript,
+        rng,
+    )
+}
+
+/// Second half of [`compute_raw_trace`]: everything that follows the
+/// synthesis of the circuit, given its result (see [`synthesize_advice`]).
+///
+/// The synthesis is the one part of the trace that uses a single thread and
+/// touches neither the transcript nor the randomness, so a prover of several
+/// instances can run it for all of them at once and then call this function
+/// for each.
+pub(crate) fn compute_raw_trace_from_witness<F, CS: PolynomialCommitmentScheme<F>, T: Transcript>(
+    params: &CS::Parameters,
+    pk: &ProvingKey<F, CS>,
+    witness: SynthesizedAdvice<F>,
     #[cfg(feature = "committed-instances")] nb_committed_instances: usize,
     instances: &[&[F]],
     transcript: &mut T,
@@ -117,9 +173,10 @@ where
 
     let domain = &pk.vk.domain;
 
-    let instance = compute_instances(params, pk, instances, nb_committed_instances, transcript)?;
+    let instance_values =
+        compute_instance_values(params, pk, instances, nb_committed_instances, transcript)?;
 
-    let advice = parse_advices(params, pk, circuit, instances, transcript, &mut rng)?;
+    let advice = commit_advice(params, pk, witness, transcript, &mut rng)?;
 
     // Helper: sample `num_sets` blinding vectors, each of length `inner_len`.
     // Used to pre-generate every blinding the parallel compute sections below
@@ -164,7 +221,7 @@ where
                     &theta,
                     &advice.advice_polys,
                     &pk.fixed_values,
-                    &instance.instance_values,
+                    &instance_values,
                     blinds,
                 )
             })
@@ -203,7 +260,7 @@ where
                 &pk.permutation,
                 &advice.advice_polys,
                 &pk.fixed_values,
-                &instance.instance_values,
+                &instance_values,
                 beta,
                 gamma,
                 perm_blindings,
@@ -238,9 +295,9 @@ where
     );
 
     // Write permutation commitments first.
-    let permutations = perm_computed.write_and_convert(domain, transcript)?;
+    let permutations = perm_computed.write(transcript)?;
 
-    // Then write logup commitments and convert to coefficient form.
+    // Then write logup commitments.
     let (computed, all_helper_commitments) = logup_computed?;
     for (c, helper_commitments) in computed.iter().zip(all_helper_commitments.iter()) {
         for h_commitment in helper_commitments {
@@ -248,19 +305,16 @@ where
         }
         transcript.write(&c.aggregator_commitment)?;
     }
-    let lookups: Vec<logup::prover::Committed<F>> = computed
-        .into_par_iter()
-        .map(|c| {
-            let helper_polys = c
+    let lookups: Vec<RawLookup<F>> = computed
+        .into_iter()
+        .map(|c| RawLookup {
+            multiplicities: c.multiplicities,
+            helper_polys: c
                 .helper_polys_lagrange
                 .into_iter()
-                .map(|h| domain.lagrange_to_coeff(domain.lagrange_from_vec(h)))
-                .collect();
-            logup::prover::Committed {
-                multiplicities: domain.lagrange_to_coeff(c.multiplicities),
-                helper_polys,
-                aggregator_poly: domain.lagrange_to_coeff(c.aggregator_poly),
-            }
+                .map(|h| domain.lagrange_from_vec(h))
+                .collect(),
+            aggregator_poly: c.aggregator_poly,
         })
         .collect();
 
@@ -279,7 +333,7 @@ where
                 trash_challenge,
                 &advice.advice_polys,
                 &pk.fixed_values,
-                &instance.instance_values,
+                &instance_values,
                 transcript,
             )
         })
@@ -310,14 +364,8 @@ where
     let nb_y = (n_gate_polys + n_perm + n_logup + n_trash).max(1);
     let y: Vec<F> = (0..nb_y).map(|_| transcript.squeeze_challenge()).collect();
 
-    let InstanceSingle {
-        instance_polys,
-        instance_values,
-    } = instance;
-
     Ok(RawTrace {
         advice_lagrange: advice.advice_polys,
-        instance_polys,
         instance_values,
         lookups,
         trashcans,
@@ -364,18 +412,43 @@ where
         transcript,
         rng,
     )?;
+    // The raw trace is in Lagrange form; the rest of the prover works with
+    // coefficients.
     let advice_polys = raw
         .advice_lagrange
         .into_par_iter()
         .map(|p| domain.lagrange_to_coeff(p))
         .collect();
+    let instance_polys = instance_values_to_coeff(domain, &raw.instance_values);
+    let permutations = permutation::prover::Committed {
+        sets: raw
+            .permutations
+            .into_par_iter()
+            .map(|poly| permutation::prover::CommittedSet {
+                permutation_product_poly: domain.lagrange_to_coeff(poly),
+            })
+            .collect(),
+    };
+    let lookups: Vec<logup::prover::Committed<F>> = raw
+        .lookups
+        .into_par_iter()
+        .map(|c| logup::prover::Committed {
+            multiplicities: domain.lagrange_to_coeff(c.multiplicities),
+            helper_polys: c
+                .helper_polys
+                .into_iter()
+                .map(|h| domain.lagrange_to_coeff(h))
+                .collect(),
+            aggregator_poly: domain.lagrange_to_coeff(c.aggregator_poly),
+        })
+        .collect();
     Ok(ProverTrace {
         advice_polys,
-        instance_polys: raw.instance_polys,
+        instance_polys,
         instance_values: raw.instance_values,
-        lookups: raw.lookups,
+        lookups,
         trashcans: raw.trashcans,
-        permutations: raw.permutations,
+        permutations,
         beta: raw.beta,
         gamma: raw.gamma,
         theta: raw.theta,
@@ -562,6 +635,7 @@ where
     )
 }
 
+#[cfg_attr(not(feature = "bench-internal"), allow(dead_code))]
 pub(super) fn compute_instances<F, CS, T>(
     params: &CS::Parameters,
     pk: &ProvingKey<F, CS>,
@@ -580,7 +654,51 @@ where
         + Ord
         + FromUniformBytes<64>,
 {
-    let instance_values = instances
+    let instance_values =
+        compute_instance_values(params, pk, instances, nb_committed_instances, transcript)?;
+    let instance_polys = instance_values_to_coeff(&pk.vk.domain, &instance_values);
+
+    Ok(InstanceSingle {
+        instance_values,
+        instance_polys,
+    })
+}
+
+/// Coefficient form of the instance columns.
+fn instance_values_to_coeff<F: WithSmallOrderMulGroup<3>>(
+    domain: &EvaluationDomain<F>,
+    instance_values: &[Polynomial<F, LagrangeCoeff>],
+) -> Vec<Polynomial<F, Coeff>> {
+    instance_values
+        .iter()
+        .map(|poly| {
+            let lagrange_vec = domain.lagrange_from_vec(poly.to_vec());
+            domain.lagrange_to_coeff(lagrange_vec)
+        })
+        .collect()
+}
+
+/// The instance columns in Lagrange form, absorbed into the transcript.
+/// First half of [`compute_instances`].
+fn compute_instance_values<F, CS, T>(
+    params: &CS::Parameters,
+    pk: &ProvingKey<F, CS>,
+    instances: &[&[F]],
+    nb_committed_instances: usize,
+    transcript: &mut T,
+) -> Result<Vec<Polynomial<F, LagrangeCoeff>>, Error>
+where
+    T: Transcript,
+    CS: PolynomialCommitmentScheme<F>,
+    CS::Commitment: Hashable<T::Hash>,
+    F: WithSmallOrderMulGroup<3>
+        + Sampleable<T::Hash>
+        + Hashable<T::Hash>
+        + Hash
+        + Ord
+        + FromUniformBytes<64>,
+{
+    instances
         .iter()
         .enumerate()
         .map(|(i, values)| {
@@ -612,22 +730,10 @@ where
 
             Ok(poly)
         })
-        .collect::<Result<Vec<_>, _>>()?;
-
-    let instance_polys: Vec<_> = instance_values
-        .iter()
-        .map(|poly| {
-            let lagrange_vec = pk.vk.domain.lagrange_from_vec(poly.to_vec());
-            pk.vk.domain.lagrange_to_coeff(lagrange_vec)
-        })
-        .collect();
-
-    Ok(InstanceSingle {
-        instance_values,
-        instance_polys,
-    })
+        .collect::<Result<Vec<_>, _>>()
 }
 
+#[cfg_attr(not(feature = "bench-internal"), allow(dead_code))]
 pub(super) fn parse_advices<F, CS, ConcreteCircuit, T>(
     params: &CS::Parameters,
     pk: &ProvingKey<F, CS>,
@@ -649,6 +755,31 @@ where
         + Ord
         + FromUniformBytes<64>,
 {
+    let witness = synthesize_advice(pk, circuit, instances)?;
+    commit_advice(params, pk, witness, transcript, rng)
+}
+
+/// The advice columns of a circuit, as assigned by its synthesis, before they
+/// are blinded and committed to. See [`synthesize_advice`].
+pub(crate) struct SynthesizedAdvice<F: PrimeField> {
+    advice_values: Vec<Polynomial<F, LagrangeCoeff>>,
+    unblinded_advice: HashSet<usize>,
+}
+
+/// Synthesizes `circuit` and returns its advice columns.
+///
+/// First half of [`parse_advices`]. It depends on neither the transcript nor
+/// the prover's randomness, and it runs on a single thread.
+pub(crate) fn synthesize_advice<F, CS, ConcreteCircuit>(
+    pk: &ProvingKey<F, CS>,
+    circuit: &ConcreteCircuit,
+    instances: &[&[F]],
+) -> Result<SynthesizedAdvice<F>, Error>
+where
+    F: WithSmallOrderMulGroup<3> + Hash + Ord + FromUniformBytes<64>,
+    CS: PolynomialCommitmentScheme<F>,
+    ConcreteCircuit: Circuit<F>,
+{
     let mut meta = ConstraintSystem::default();
     #[cfg(feature = "circuit-params")]
     let config = ConcreteCircuit::configure_with_params(&mut meta, circuit.params());
@@ -659,10 +790,6 @@ where
     // Selector optimizations cannot be applied here; use the ConstraintSystem
     // from the verification key.
     let meta = &pk.vk.cs;
-
-    let mut advice = AdviceSingle::<F, LagrangeCoeff> {
-        advice_polys: vec![domain.empty_lagrange(); meta.num_advice_columns],
-    };
 
     let unusable_rows_start = domain.n as usize - (meta.blinding_factors() + 1);
 
@@ -691,10 +818,44 @@ where
         pk.region_starts.as_deref(),
     )?;
 
-    let mut advice_values = batch_invert_rational::<F>(witness.advice);
+    let advice_values = batch_invert_rational::<F>(witness.advice);
+
+    Ok(SynthesizedAdvice {
+        advice_values,
+        unblinded_advice: witness.unblinded_advice,
+    })
+}
+
+/// Blinds the advice columns and commits to them.
+///
+/// Second half of [`parse_advices`].
+pub(super) fn commit_advice<F, CS, T>(
+    params: &CS::Parameters,
+    pk: &ProvingKey<F, CS>,
+    witness: SynthesizedAdvice<F>,
+    transcript: &mut T,
+    rng: &mut (impl RngCore + CryptoRng),
+) -> Result<AdviceSingle<F, LagrangeCoeff>, Error>
+where
+    CS: PolynomialCommitmentScheme<F>,
+    T: Transcript,
+    CS::Commitment: Hashable<T::Hash>,
+    F: WithSmallOrderMulGroup<3>
+        + Sampleable<T::Hash>
+        + Hashable<T::Hash>
+        + Hash
+        + Ord
+        + FromUniformBytes<64>,
+{
+    let domain = &pk.vk.domain;
+    let unusable_rows_start = domain.n as usize - (pk.vk.cs.blinding_factors() + 1);
+    let SynthesizedAdvice {
+        mut advice_values,
+        unblinded_advice,
+    } = witness;
 
     for (i, advice_values) in advice_values.iter_mut().enumerate() {
-        if !witness.unblinded_advice.contains(&i) {
+        if !unblinded_advice.contains(&i) {
             for cell in &mut advice_values[unusable_rows_start..] {
                 *cell = F::random(&mut *rng);
             }
@@ -716,9 +877,9 @@ where
         transcript.write(commitment)?;
     }
 
-    advice.advice_polys = advice_values;
-
-    Ok(advice)
+    Ok(AdviceSingle {
+        advice_polys: advice_values,
+    })
 }
 
 pub(crate) fn compute_nu_poly<F: WithSmallOrderMulGroup<3>, CS: PolynomialCommitmentScheme<F>>(
@@ -1013,6 +1174,7 @@ pub(crate) fn compute_queries<
 }
 
 #[derive(Clone)]
+#[cfg_attr(not(feature = "bench-internal"), allow(dead_code))]
 pub(super) struct InstanceSingle<F: PrimeField> {
     pub instance_values: Vec<Polynomial<F, LagrangeCoeff>>,
     pub instance_polys: Vec<Polynomial<F, Coeff>>,

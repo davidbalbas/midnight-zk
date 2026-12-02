@@ -12,8 +12,10 @@ use midnight_proofs::{
     dev::MockProver,
     plonk::{
         create_proof as create_plonk_proof, keygen_pk, keygen_vk, keygen_vk_with_k,
-        prepare as prepare_plonk_proof, Advice, Circuit, Column, ConstraintSystem, Constraints,
-        Error, Fixed, ProvingKey, TableColumn, VerifyingKey,
+        prepare as prepare_plonk_proof,
+        protogalaxy::{ProtogalaxyProver, ProtogalaxyVerifier},
+        Advice, Circuit, Column, ConstraintSystem, Constraints, Error, Fixed, ProvingKey,
+        TableColumn, VerifyingKey,
     },
     poly::{
         commitment::{Guard, PolynomialCommitmentScheme},
@@ -552,4 +554,61 @@ fn plonk_api() {
         pk.get_vk(),
         &proof[..],
     );
+
+    /// Folds `NB` instances of the circuit, and checks that the fold verifies
+    /// and that a fold with two trace proofs exchanged does not.
+    fn fold_and_verify<const NB: usize>(params: &ParamsKZG<Bls12>, pk: &ProvingKey<Scalar, Scheme>) {
+        let (a, instance, lookup_table) = common!(Scalar);
+        let circuits: Vec<MyCircuit<Scalar>> = (0..NB)
+            .map(|_| MyCircuit {
+                a: Value::known(a),
+                lookup_table: lookup_table.clone(),
+            })
+            .collect();
+        let pubinputs = [instance];
+        let columns: [&[Scalar]; 1] = [&pubinputs[..]];
+        let instances: Vec<&[&[Scalar]]> = (0..NB).map(|_| &columns[..]).collect();
+
+        let mut transcript = CircuitTranscript::<State>::init();
+        let trace_proofs = ProtogalaxyProver::<Scalar, Scheme, NB>::fold(
+            params,
+            pk.clone(),
+            circuits,
+            &instances,
+            OsRng,
+            &mut transcript,
+        )
+        .expect("folding should not fail");
+        let proof = transcript.finalize();
+        assert_eq!(trace_proofs.len(), NB);
+
+        let verify = |trace_proofs: &[Vec<u8>]| {
+            let mut transcript = CircuitTranscript::<State>::init_from_bytes(&proof);
+            ProtogalaxyVerifier::<Scalar, Scheme, NB>::fold(
+                pk.get_vk(),
+                &instances,
+                trace_proofs,
+                &mut transcript,
+            )
+            .ok()
+            .filter(|_| transcript.assert_empty().is_ok())
+            .is_some_and(|guard| guard.verify(&params.verifier_params()).is_ok())
+        };
+        assert!(verify(&trace_proofs), "the fold of {NB} instances must verify");
+
+        // The traces are blinded, so no two of them are equal, and the folding
+        // challenges depend on the order in which they are absorbed.
+        let mut exchanged = trace_proofs.clone();
+        exchanged.swap(0, 1);
+        assert!(!verify(&exchanged), "exchanged trace proofs must not verify");
+    }
+
+    // With `PG_CHECK_STEP6` set, the folding prover recomputes the folding
+    // quotient and the error terms with the generic PLONK evaluator, on fully
+    // materialised traces, and asserts that they match what its own evaluator
+    // produced.
+    std::env::set_var("PG_CHECK_STEP6", "1");
+    fold_and_verify::<2>(&params, &pk);
+    fold_and_verify::<4>(&params, &pk);
+    fold_and_verify::<8>(&params, &pk);
 }

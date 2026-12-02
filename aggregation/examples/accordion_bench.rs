@@ -32,7 +32,9 @@
 //!
 //! - prover: wall-clock time of `fold` (resp. the `k` sequential `prove`
 //!   calls). Circuit synthesis is included; sampling the instance–witness pairs
-//!   is not.
+//!   is not. `fold` synthesizes the circuit of one instance while it commits
+//!   to the trace of the previous one, unless `PG_NO_PIPELINE` is set; the
+//!   `prove` calls do not overlap.
 //! - prover CPU: user + system CPU time of the whole process over the same
 //!   span, from which the driver derives the share of cores in use.
 //! - peak RSS: on Linux, the peak resident set size over the prover span.

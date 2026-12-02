@@ -16,12 +16,16 @@
 //!
 //! ## Circuit size
 //!
-//! Step 5 of the folding prover materialises `ext_len` copies of the whole
-//! prover trace, where `ext_len` is the smallest multiple of `NB_FOLDED` above
-//! `d · (NB_FOLDED − 1) − NB_FOLDED` and `d` is the degree of the PLONK
-//! numerator in the folded variables (see `folding_extended_len`). Memory therefore
-//! grows linearly in the folding width. `N_SHA` in `circuits/sha_multi.rs` controls
-//! the circuit size and hence how large a width fits in RAM.
+//! The folding prover holds the `NB_FOLDED` prover traces in memory, and
+//! nothing else of that size: memory grows linearly in the folding width.
+//! `N_SHA` in `circuits/sha_multi.rs` controls the circuit size and hence how
+//! large a width fits in RAM.
+//!
+//! The `ext_len` printed for each width is the number of points of the folding
+//! domain: the smallest multiple of `NB_FOLDED` above
+//! `d · (NB_FOLDED − 1) − NB_FOLDED`, where `d` is the largest degree of a
+//! constraint in the folded variables (see `folding_extended_len`). It bounds
+//! the prover's work per row; lower-degree constraints use fewer points.
 //!
 //! ## SRS
 //!

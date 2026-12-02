@@ -13,11 +13,12 @@ use crate::{
     },
     plonk::{
         linearization::prover::compute_linearization_poly,
+        protogalaxy::evaluator::FoldingEvaluator,
         protogalaxy::utils::{
             batch_traces_fft, eval_lagrange_on_beta, fold_traces, FoldingDomain,
             FoldingLogupTrace, FoldingProverTrace,
         },
-        prover::compute_raw_trace,
+        prover::{compute_raw_trace_from_witness, synthesize_advice},
         traces::ProverTrace,
     },
     poly::{
@@ -67,17 +68,19 @@ impl<F: WithSmallOrderMulGroup<3>, CS: PolynomialCommitmentScheme<F>, const NB_F
     /// Keeping the traces on independent transcripts is what lets the verifier
     /// read them in parallel: on a single transcript, hashing the commitments
     /// of all instances is one sequential chain.
-    pub fn fold<C, T>(
+    pub fn fold<C, T, R>(
         params: &CS::Parameters,
         pk: ProvingKey<F, CS>,
         circuits: Vec<C>,
         instances: &[&[&[F]]],
-        mut rng: impl CryptoRng + RngCore,
+        mut rng: R,
         transcript: &mut T,
     ) -> Result<Vec<Vec<u8>>, Error>
     where
         C: Circuit<F>,
-        T: Transcript,
+        T: Transcript + Send,
+        R: CryptoRng + RngCore + Send,
+        CS::Parameters: Sync,
         CS::Commitment: Hashable<T::Hash>,
         F: WithSmallOrderMulGroup<3>
             + Sampleable<T::Hash>
@@ -92,49 +95,86 @@ impl<F: WithSmallOrderMulGroup<3>, CS: PolynomialCommitmentScheme<F>, const NB_F
 
         let domain = pk.vk.get_domain();
 
-        // ── Step 1: compute k standard PLONK traces (advice stays Lagrange) ──
+        // ── Step 1: compute k standard PLONK traces ───────────────────────────
         // Each on its own transcript; see the documentation of this function.
+        //
+        // A trace has two halves. Synthesizing the circuit uses one thread and
+        // depends on nothing but the circuit; the rest (commitments, permutation
+        // and lookup arguments) is parallel within itself. The two are
+        // pipelined: while the thread pool completes the trace of one instance,
+        // this thread synthesizes the circuit of the next. (The circuits stay on
+        // this thread, so they need not be `Send`.) `PG_NO_PIPELINE=1` runs the
+        // two halves one after the other instead, for comparison.
         let t0 = Instant::now();
+        let pipeline = std::env::var("PG_NO_PIPELINE").is_err();
         let mut trace_proofs: Vec<Vec<u8>> = Vec::with_capacity(NB_FOLDED);
         let mut trace_digests: Vec<F> = Vec::with_capacity(NB_FOLDED);
-        let folding_traces: Vec<FoldingProverTrace<F>> = circuits
-            .into_iter()
-            .zip(instances.iter())
-            .map(|(circuit, inst)| -> Result<FoldingProverTrace<F>, Error> {
-                let mut trace_transcript = T::init();
-                let raw = compute_raw_trace(
+        let mut folding_traces: Vec<FoldingProverTrace<F>> = Vec::with_capacity(NB_FOLDED);
+
+        let mut next_witness = match circuits.first() {
+            Some(circuit) => Some(synthesize_advice(&pk, circuit, instances[0])?),
+            None => None,
+        };
+        for i in 0..NB_FOLDED {
+            let witness = next_witness.take().expect("one witness per instance");
+            let mut trace_transcript = T::init();
+            let complete_trace = |transcript: &mut T, rng: &mut R| {
+                compute_raw_trace_from_witness(
                     params,
                     &pk,
-                    &circuit,
+                    witness,
                     #[cfg(feature = "committed-instances")] 0,
-                    inst,
-                    &mut trace_transcript,
-                    &mut rng,
-                )?;
-                trace_digests.push(trace_transcript.squeeze_challenge());
-                trace_proofs.push(trace_transcript.finalize());
-                // Bring every auxiliary polynomial into Lagrange form once, here,
-                // rather than once per extended evaluation point inside step 6.
-                let to_lag = |q: Polynomial<F, Coeff>| domain.coeff_to_lagrange(q);
-                Ok(FoldingProverTrace {
-                    advice_polys: raw.advice_lagrange,
-                    instance_polys: raw.instance_values,
-                    lookups: raw.lookups.into_iter().map(|l| FoldingLogupTrace {
-                        multiplicities: to_lag(l.multiplicities),
-                        helper_polys: l.helper_polys.into_iter().map(to_lag).collect(),
-                        aggregator_poly: to_lag(l.aggregator_poly),
-                    }).collect(),
-                    trash_polys: raw.trashcans.into_iter().map(|t| to_lag(t.trash_poly)).collect(),
-                    perm_polys: raw.permutations.sets.into_iter()
-                        .map(|s| to_lag(s.permutation_product_poly)).collect(),
-                    beta: raw.beta,
-                    gamma: raw.gamma,
-                    theta: raw.theta,
-                    trash_challenge: raw.trash_challenge,
-                    y: raw.y,
+                    instances[i],
+                    transcript,
+                    rng,
+                )
+            };
+            let synthesize_next = || {
+                circuits.get(i + 1).map(|circuit| synthesize_advice(&pk, circuit, instances[i + 1]))
+            };
+            let (raw, next) = if pipeline {
+                let (transcript, rng) = (&mut trace_transcript, &mut rng);
+                std::thread::scope(|scope| {
+                    let trace = scope.spawn(move || complete_trace(transcript, rng));
+                    let next = synthesize_next();
+                    (trace.join().expect("the trace computation panicked"), next)
                 })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+            } else {
+                let raw = complete_trace(&mut trace_transcript, &mut rng);
+                (raw, synthesize_next())
+            };
+            let raw = raw?;
+            next_witness = next.transpose()?;
+
+            trace_digests.push(trace_transcript.squeeze_challenge());
+            trace_proofs.push(trace_transcript.finalize());
+            // The raw trace is in Lagrange form, which is the form the folding
+            // works in: nothing to convert.
+            folding_traces.push(FoldingProverTrace {
+                advice_polys: raw.advice_lagrange,
+                instance_polys: raw.instance_values,
+                lookups: raw
+                    .lookups
+                    .into_iter()
+                    .map(|l| FoldingLogupTrace {
+                        multiplicities: l.multiplicities,
+                        helper_polys: l.helper_polys,
+                        aggregator_poly: l.aggregator_poly,
+                    })
+                    .collect(),
+                trash_polys: raw
+                    .trashcans
+                    .into_iter()
+                    .map(|t| domain.coeff_to_lagrange(t.trash_poly))
+                    .collect(),
+                perm_polys: raw.permutations,
+                beta: raw.beta,
+                gamma: raw.gamma,
+                theta: raw.theta,
+                trash_challenge: raw.trash_challenge,
+                y: raw.y,
+            });
+        }
 
         let traces_refs: Vec<&FoldingProverTrace<F>> = folding_traces.iter().collect();
         eprintln!("[protogalaxy] step1 compute_traces:     {:>8.2?}", t0.elapsed());
@@ -147,84 +187,83 @@ impl<F: WithSmallOrderMulGroup<3>, CS: PolynomialCommitmentScheme<F>, const NB_F
         }
         let beta_pg: F = transcript.squeeze_challenge();
 
-        // ── Step 3: precompute Lagrange-form proving-key data ─────────────────
-        let l0_lag = domain.extended_to_lagrange(pk.l0.clone());
-        let l_last_lag = domain.extended_to_lagrange(pk.l_last.clone());
-        let l_active_lag = domain.extended_to_lagrange(pk.l_active_row.clone());
-        let perm_pk_lag: Vec<Polynomial<F, LagrangeCoeff>> = pk
-            .permutation
-            .polys
-            .iter()
-            .map(|p| domain.coeff_to_lagrange(p.clone()))
-            .collect();
-
+        // ── Step 3: Lagrange basis at beta ────────────────────────────────────
         let beta_coeffs = eval_lagrange_on_beta(domain, &beta_pg);
 
         // ── Step 4: set up the dk-domain ──────────────────────────────────────
         // The instances are interpolated over a domain H of size NB_FOLDED, and
         // G is evaluated on just enough cosets of H to recover the quotient K
-        // exactly in step 7.
+        // exactly.
         let dk_domain = FoldingDomain::new(&pk.vk.cs, NB_FOLDED);
 
-        // ── Step 5: batch traces over dk-domain ───────────────────────────────
-        let t1 = Instant::now();
-        let lifted = batch_traces_fft(&dk_domain, &traces_refs);
-        eprintln!("[protogalaxy] step5 batch_traces:        {:>8.2?}", t1.elapsed());
-
-        // ── Step 6: evaluate circuit identity at each extended dk-point ───────
+        // ── Steps 5-6: the quotient K = G / Z_dk ──────────────────────────────
+        // G(x) = ⟨nu(W(x)), beta_coeffs⟩, with W the interpolant of the traces.
+        // The evaluator works row block by row block and never materialises
+        // W(x); see `evaluator.rs`.
         let t2 = Instant::now();
-        // g_poly[t] = G(x_t) = ⟨nu_t, beta_coeffs⟩
-        let nu_ctx = NuContext {
+        let evaluator = FoldingEvaluator::new(&pk, traces_refs[0]);
+        eprintln!(
+            "[protogalaxy] step5 prepare_evaluator:  {:>8.2?}  ({})",
+            t2.elapsed(),
+            evaluator.stats(&dk_domain)
+        );
+        let t2 = Instant::now();
+        let k_coeffs = evaluator.quotient(&dk_domain, &traces_refs, &beta_coeffs);
+        eprintln!("[protogalaxy] step6 eval_G_poly:         {:>8.2?}", t2.elapsed());
+
+        // `PG_CHECK_STEP6=1` recomputes K, and below the error terms, with the
+        // generic evaluator on fully materialised traces, and asserts that the
+        // results are identical.
+        let reference = std::env::var("PG_CHECK_STEP6").is_ok().then(|| {
+            let perm_pk_lag: Vec<Polynomial<F, LagrangeCoeff>> = pk
+                .permutation
+                .polys
+                .iter()
+                .map(|p| domain.coeff_to_lagrange(p.clone()))
+                .collect();
+            (
+                domain.extended_to_lagrange(pk.l0.clone()),
+                domain.extended_to_lagrange(pk.l_last.clone()),
+                domain.extended_to_lagrange(pk.l_active_row.clone()),
+                perm_pk_lag,
+            )
+        });
+        let nu_ctx = reference.as_ref().map(|(l0, l_last, l_active, perm_pk)| NuContext {
             pk: &pk,
             domain,
-            l0: &l0_lag,
-            l_last: &l_last_lag,
-            l_active: &l_active_lag,
-            perm_pk: &perm_pk_lag,
-        };
-
-        // Parallel over the extended points: each is independent, and the
-        // per-point work no longer owns the whole machine.
-        let g_poly: Vec<F> = lifted
-            .par_iter()
-            .map(|trace_t| {
-                let nu_t = nu_ctx.numerator(trace_t);
-                nu_t.values.iter().zip(beta_coeffs.iter()).map(|(v, b)| *v * b).sum()
-            })
-            .collect();
-
-        if std::env::var("PG_CHECK_STEP6").is_ok() {
+            l0,
+            l_last,
+            l_active,
+            perm_pk,
+        });
+        if let Some(nu_ctx) = &nu_ctx {
             let t = Instant::now();
-            let reference: Vec<F> = lifted
-                .iter()
+            let lifted = batch_traces_fft(&dk_domain, &traces_refs);
+            let g_poly: Vec<F> = lifted
+                .par_iter()
                 .map(|trace_t| {
-                    let nu_t = nu_ctx.numerator_reference(trace_t);
+                    let nu_t = nu_ctx.numerator(trace_t);
                     nu_t.values.iter().zip(beta_coeffs.iter()).map(|(v, b)| *v * b).sum()
                 })
                 .collect();
-            assert_eq!(
-                g_poly.len(),
-                reference.len(),
-                "step6: g_poly length differs"
-            );
-            for (t, (fast, refv)) in g_poly.iter().zip(reference.iter()).enumerate() {
+            let k_reference = dk_domain.quotient_coeffs(g_poly);
+            assert_eq!(k_coeffs.len(), k_reference.len(), "step6: K length differs");
+            for (i, (fast, refv)) in k_coeffs.iter().zip(k_reference.iter()).enumerate() {
                 assert!(
                     fast == refv,
-                    "step6: g_poly differs from reference at point {t}"
+                    "step6: K differs from reference at coefficient {i}"
                 );
             }
             eprintln!(
-                "[protogalaxy] step6 REFERENCE (check): {:>8.2?}  -- g_poly identical",
+                "[protogalaxy] step6 REFERENCE (check): {:>8.2?}  -- K identical",
                 t.elapsed()
             );
         }
 
-        eprintln!("[protogalaxy] step6 eval_G_poly:         {:>8.2?}", t2.elapsed());
-
         // ── Step 7: compute K = G / Z_dk and commit ───────────────────────────
         let t3 = Instant::now();
         let k_poly: Polynomial<F, Coeff> = Polynomial {
-            values: dk_domain.quotient_coeffs(g_poly),
+            values: k_coeffs,
             _marker: PhantomData,
         };
 
@@ -239,23 +278,21 @@ impl<F: WithSmallOrderMulGroup<3>, CS: PolynomialCommitmentScheme<F>, const NB_F
         let t4 = Instant::now();
         let folded = fold_traces(&dk_domain, &traces_refs, &gamma);
 
-        let nu_folded = nu_ctx.numerator(&folded);
+        let error_terms = evaluator.numerator(&folded);
 
-        if std::env::var("PG_CHECK_STEP6").is_ok() {
-            let reference = nu_ctx.numerator_reference(&folded);
-            assert_eq!(nu_folded.values.len(), reference.values.len());
-            for (i, (fast, refv)) in
-                nu_folded.values.iter().zip(reference.values.iter()).enumerate()
-            {
-                assert!(
-                    fast == refv,
-                    "step8-9: error_terms differ from reference at row {i}"
-                );
+        if let Some(nu_ctx) = &nu_ctx {
+            for reference in [nu_ctx.numerator(&folded), nu_ctx.numerator_reference(&folded)] {
+                assert_eq!(error_terms.len(), reference.values.len());
+                for (i, (fast, refv)) in error_terms.iter().zip(reference.values.iter()).enumerate()
+                {
+                    assert!(
+                        fast == refv,
+                        "step8-9: error_terms differ from reference at row {i}"
+                    );
+                }
             }
             eprintln!("[protogalaxy] step8-9 REFERENCE (check): error_terms identical");
         }
-
-        let error_terms = nu_folded.values;
         eprintln!("[protogalaxy] step8-9 fold+nu_folded:   {:>8.2?}", t4.elapsed());
 
         // K(gamma) is the evaluation of the *committed* polynomial: it is opened
@@ -300,10 +337,11 @@ impl<F: WithSmallOrderMulGroup<3>, CS: PolynomialCommitmentScheme<F>, const NB_F
 
 
 
-/// Everything `evaluate_numerator` needs besides the trace itself.
+/// The generic PLONK evaluator, applied to a fully materialised trace.
 ///
-/// Holds both the optimised and the pre-optimisation ("reference") way of
-/// computing the numerator, so `PG_CHECK_STEP6=1` can assert they agree.
+/// The prover does not use it: it evaluates the numerator with
+/// `FoldingEvaluator`. This is the reference that `PG_CHECK_STEP6=1` checks
+/// that evaluator against, in two variants.
 struct NuContext<'a, F: WithSmallOrderMulGroup<3>, CS: PolynomialCommitmentScheme<F>> {
     pk: &'a ProvingKey<F, CS>,
     domain: &'a EvaluationDomain<F>,
@@ -314,8 +352,7 @@ struct NuContext<'a, F: WithSmallOrderMulGroup<3>, CS: PolynomialCommitmentSchem
 }
 
 impl<F: WithSmallOrderMulGroup<3>, CS: PolynomialCommitmentScheme<F>> NuContext<'_, F, CS> {
-    /// Optimised path: the trace is already in Lagrange form, so the numerator
-    /// is evaluated with no basis conversion at all.
+    /// The generic evaluator on the trace as it is, in Lagrange form.
     fn numerator(&self, trace: &FoldingProverTrace<F>) -> Polynomial<F, LagrangeCoeff> {
         let lookup_aux: Vec<LookupAux<'_, F, LagrangeCoeff>> = trace
             .lookups
@@ -348,12 +385,9 @@ impl<F: WithSmallOrderMulGroup<3>, CS: PolynomialCommitmentScheme<F>> NuContext<
         )
     }
 
-    /// Reference path, kept for verification only.
-    ///
-    /// Converts the auxiliary polynomials back to coefficient form and calls the
-    /// converting `evaluate_numerator` — i.e. exactly what the prover did before
-    /// this optimisation, one FFT per polynomial per evaluation point. Strictly
-    /// slower; used only under `PG_CHECK_STEP6`.
+    /// The generic evaluator through its coefficient-form entry point, the one
+    /// the PLONK prover itself uses: the auxiliary polynomials are converted
+    /// to coefficient form and back.
     fn numerator_reference(&self, trace: &FoldingProverTrace<F>) -> Polynomial<F, LagrangeCoeff> {
         let to_coeff = |q: &Polynomial<F, LagrangeCoeff>| self.domain.lagrange_to_coeff(q.clone());
 

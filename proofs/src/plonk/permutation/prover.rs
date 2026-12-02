@@ -42,8 +42,24 @@ pub(crate) struct Computed<F: PrimeField, C> {
 }
 
 impl<F: WithSmallOrderMulGroup<3>, C> Computed<F, C> {
+    /// Write commitments to the transcript in order, and return the z
+    /// polynomials in Lagrange form.
+    pub(crate) fn write<T: Transcript>(
+        self,
+        transcript: &mut T,
+    ) -> Result<Vec<Polynomial<F, LagrangeCoeff>>, Error>
+    where
+        C: Hashable<T::Hash>,
+    {
+        for commitment in &self.commitments {
+            transcript.write(commitment)?;
+        }
+        Ok(self.z_polys)
+    }
+
     /// Write commitments to the transcript in order, then convert z polynomials
     /// to coefficient form.
+    #[cfg_attr(not(feature = "bench-internal"), allow(dead_code))]
     pub(crate) fn write_and_convert<T: Transcript>(
         self,
         domain: &EvaluationDomain<F>,
@@ -52,12 +68,8 @@ impl<F: WithSmallOrderMulGroup<3>, C> Computed<F, C> {
     where
         C: Hashable<T::Hash>,
     {
-        for commitment in &self.commitments {
-            transcript.write(commitment)?;
-        }
-
         let sets: Vec<_> = self
-            .z_polys
+            .write(transcript)?
             .into_par_iter()
             .map(|poly| CommittedSet {
                 permutation_product_poly: domain.lagrange_to_coeff(poly),

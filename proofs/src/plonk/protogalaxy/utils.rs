@@ -6,9 +6,12 @@ use std::{
 
 use ff::{Field, PrimeField, WithSmallOrderMulGroup};
 use midnight_curves::fft::compute_twiddles;
-use rayon::iter::{
-    IndexedParallelIterator, IntoParallelIterator, IntoParallelRefIterator,
-    IntoParallelRefMutIterator, ParallelIterator,
+use rayon::{
+    iter::{
+        IndexedParallelIterator, IntoParallelIterator, IntoParallelRefIterator,
+        IntoParallelRefMutIterator, ParallelIterator,
+    },
+    slice::ParallelSliceMut,
 };
 
 use crate::{
@@ -133,11 +136,14 @@ pub(crate) fn folding_degree<F: PrimeField>(cs: &ConstraintSystem<F>) -> usize {
     [gates, permutation, lookups, trashcans].into_iter().max().unwrap()
 }
 
-/// Number of points on which the folding prover evaluates the PLONK numerator
-/// to fold `nb_folded` instances of the circuit `cs`.
+/// Number of points of the folding domain used to fold `nb_folded` instances
+/// of the circuit `cs`: the points that determine the folding quotient, given
+/// the largest degree of a constraint of the circuit in the folded variables.
 ///
-/// The prover materialises that many copies of the trace, so this is what
-/// drives its running time and memory.
+/// It bounds the work of the folding prover per row of the circuit. Only the
+/// constraints of that largest degree are evaluated on all of these points,
+/// though; every other constraint is evaluated on the points its own degree
+/// calls for.
 pub fn folding_extended_len<F: PrimeField>(cs: &ConstraintSystem<F>, nb_folded: usize) -> usize {
     FoldingDomain::new(cs, nb_folded).extended_len()
 }
@@ -149,15 +155,12 @@ pub(crate) struct FoldingLogupTrace<F: PrimeField> {
     pub aggregator_poly: Polynomial<F, LagrangeCoeff>,
 }
 
-/// A single PLONK prover trace lifted for protogalaxy folding.
+/// A single PLONK prover trace, as the protogalaxy folding works on it.
 ///
-/// *Every* polynomial is kept in Lagrange (evaluation) form, so
-/// `evaluate_numerator_prepared::<LagrangeCoeff>` can be called with no
-/// conversion at all. Folding is a linear combination and the change of basis
-/// is linear, so the two commute: converting once per input trace (`k` of them)
-/// is equivalent to — and far cheaper than — converting once per extended
-/// evaluation point (`ext_len` of them, which is what the coefficient-form
-/// representation used to cost).
+/// *Every* polynomial is kept in Lagrange (evaluation) form: folding evaluates
+/// the PLONK numerator on the rows of the circuit, and that is also the form
+/// in which the prover computes and commits to these polynomials, so a trace
+/// is never converted.
 ///
 /// Coefficient form is still needed for the polynomial openings, but only for
 /// the single *folded* trace; see `into_prover_trace`.
@@ -216,7 +219,7 @@ impl<F: PrimeField> FoldingProverTrace<F> {
     /// Traces of the same shape always flatten to the same sequence of buffer
     /// lengths, which is what lets the folding transform be applied
     /// coordinate-wise without knowing anything about the PLONK structure.
-    fn poly_values(&self) -> Vec<&[F]> {
+    pub(crate) fn poly_values(&self) -> Vec<&[F]> {
         let mut v: Vec<&[F]> = Vec::new();
         v.extend(self.advice_polys.iter().map(|p| p.values.as_slice()));
         v.extend(self.instance_polys.iter().map(|p| p.values.as_slice()));
@@ -249,7 +252,7 @@ impl<F: PrimeField> FoldingProverTrace<F> {
     ///
     /// These fold exactly like polynomial coordinates, so the transform treats
     /// them as a handful of extra columns.
-    fn challenges(&self) -> Vec<F> {
+    pub(crate) fn challenges(&self) -> Vec<F> {
         let mut v = vec![self.beta, self.gamma];
         v.extend_from_slice(&self.theta);
         v.push(self.trash_challenge);
@@ -568,8 +571,9 @@ impl<F: PrimeField> FoldingDomain<F> {
         Self::with_cosets(nb_folded.trailing_zeros(), k_len.div_ceil(nb_folded).max(1))
     }
 
-    /// The domain with `|H| = 2^log_k` and `s` cosets.
-    fn with_cosets(log_k: u32, s: usize) -> Self {
+    /// The domain with `|H| = 2^log_k` and `s` cosets. The first cosets of a
+    /// domain are the cosets of every domain with fewer of them.
+    pub(crate) fn with_cosets(log_k: u32, s: usize) -> Self {
         assert!(log_k <= F::S);
         assert!(s >= 1);
         let k = 1usize << log_k;
@@ -657,6 +661,21 @@ impl<F: PrimeField> FoldingDomain<F> {
         self.s * self.k
     }
 
+    /// Size `k` of the base domain `H`.
+    pub(crate) fn size(&self) -> usize {
+        self.k
+    }
+
+    /// `log2` of the size of `H`.
+    pub(crate) fn log_size(&self) -> u32 {
+        self.log_k
+    }
+
+    /// Number `s` of cosets of `H`.
+    pub(crate) fn cosets(&self) -> usize {
+        self.s
+    }
+
     /// The evaluation points, in order: `points()[r·k + j] = α_r·ω^j`.
     #[allow(dead_code)]
     pub(crate) fn points(&self) -> Vec<F> {
@@ -727,11 +746,21 @@ impl<F: PrimeField> FoldingDomain<F> {
     /// Interpolates `column` (the `k` input values of one coordinate) over `H`,
     /// leaving its coefficients in `column`.
     #[inline]
-    fn interpolate(&self, column: &mut [F]) {
+    pub(crate) fn interpolate(&self, column: &mut [F]) {
         fft_serial(column, &self.omega_inv_tw, self.log_k);
         for x in column.iter_mut() {
             *x *= self.k_inv;
         }
+    }
+
+    /// Evaluates the interpolant whose coefficients are in `coeffs` on coset
+    /// `r`: `out[j] = W(α_r ω^j)`.
+    #[inline]
+    pub(crate) fn evaluate_coset(&self, r: usize, coeffs: &[F], out: &mut [F]) {
+        for ((o, c), tw) in out.iter_mut().zip(coeffs.iter()).zip(self.twist[r].iter()) {
+            *o = *c * tw;
+        }
+        fft_serial(out, &self.omega_tw, self.log_k);
     }
 
     /// Evaluates the interpolant whose coefficients are in `coeffs` on the
@@ -858,6 +887,10 @@ fn fold_challenges<F: PrimeField>(
 /// scalar is read once instead of once per point, and the per-coordinate
 /// combination is done with FFTs rather than densely — `Θ(s·k·M·log k)`
 /// instead of `Θ(s·k²·M)`.
+///
+/// The prover itself no longer materialises the traces at the points of the
+/// domain (see `evaluator.rs`); this is what `PG_CHECK_STEP6=1` checks it
+/// against.
 pub(crate) fn batch_traces_fft<F: PrimeField>(
     domain: &FoldingDomain<F>,
     traces: &[&FoldingProverTrace<F>],
@@ -940,15 +973,42 @@ pub(crate) fn batch_traces<F: PrimeField>(
         .collect()
 }
 
-/// Folds `traces` into a single trace at `gamma` via Lagrange interpolation.
+/// Folds `traces` into a single trace at `gamma` via Lagrange interpolation:
+/// `∑_i L_i(gamma) · traces[i]`.
 pub(crate) fn fold_traces<F: PrimeField>(
     domain: &FoldingDomain<F>,
     traces: &[&FoldingProverTrace<F>],
     gamma: &F,
 ) -> FoldingProverTrace<F> {
     assert_eq!(traces.len(), domain.k);
-    let buf = FoldingProverTrace::zero_like(traces[0]);
-    linear_combination(buf, traces, &domain.lagrange_at(*gamma))
+    let weights = domain.lagrange_at(*gamma);
+    let inputs: Vec<Vec<&[F]>> = traces.iter().map(|t| t.poly_values()).collect();
+
+    let mut folded = FoldingProverTrace::zero_like(traces[0]);
+    // Rows per task: small enough for the output chunk to stay in cache while
+    // the traces are streamed through it one after the other.
+    const CHUNK: usize = 1 << 12;
+    folded.poly_values_mut().into_par_iter().enumerate().for_each(|(c, out)| {
+        out.par_chunks_mut(CHUNK).enumerate().for_each(|(chunk, out)| {
+            let start = chunk * CHUNK;
+            for (cols, weight) in inputs.iter().zip(weights.iter()) {
+                let input = &cols[c][start..start + out.len()];
+                for (o, v) in out.iter_mut().zip(input.iter()) {
+                    *o += *v * weight;
+                }
+            }
+        });
+    });
+
+    let n_challenges = traces[0].challenges().len();
+    let mut challenges = vec![F::ZERO; n_challenges];
+    for (trace, weight) in traces.iter().zip(weights.iter()) {
+        for (c, v) in challenges.iter_mut().zip(trace.challenges().iter()) {
+            *c += *v * weight;
+        }
+    }
+    folded.set_challenges(&challenges);
+    folded
 }
 
 #[cfg(test)]

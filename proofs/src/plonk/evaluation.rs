@@ -88,6 +88,9 @@ pub(crate) struct LookupAux<'a, F, B> {
 pub struct LookupGraphEvaluator<F: PrimeField> {
     /// The underlying computation graph
     pub graph: GraphEvaluator<F>,
+    /// Values containing the compressed inputs shifted by β, `fⱼ + β`, of
+    /// which `sum_partial_products` and `product` are computed.
+    pub inputs: Vec<ValueSource>,
     /// Value containing the sum of partial products, Σⱼ ∏_{k≠j}(fₖ + β)
     pub sum_partial_products: ValueSource,
     /// Value containing the product, ∏ⱼ(fⱼ + β)
@@ -174,9 +177,9 @@ pub struct FlatOp {
 const NUM_FIXED_CHALLENGE_SLOTS: usize = 3;
 
 /// Tag values for [`ColumnRead::col_type`].
-const COL_TYPE_FIXED: u8 = 0;
-const COL_TYPE_ADVICE: u8 = 1;
-const COL_TYPE_INSTANCE: u8 = 2;
+pub(crate) const COL_TYPE_FIXED: u8 = 0;
+pub(crate) const COL_TYPE_ADVICE: u8 = 1;
+pub(crate) const COL_TYPE_INSTANCE: u8 = 2;
 
 /// Column read: load a value from a polynomial column at a rotated index.
 #[derive(Clone, Copy, Debug)]
@@ -710,6 +713,8 @@ impl<F: WithSmallOrderMulGroup<3>> Evaluator<F> {
                             graph.add_calculation(Calculation::Add(scaled, acc))
                         });
 
+                    let inputs = compressed_inputs_cosets.clone();
+
                     let partial_products = (0..compressed_inputs_cosets.len())
                         .map(|i| {
                             let mut acc =
@@ -748,6 +753,7 @@ impl<F: WithSmallOrderMulGroup<3>> Evaluator<F> {
                     LookupGraphEvaluator {
                         selector,
                         graph,
+                        inputs,
                         sum_partial_products,
                         product,
                         table,

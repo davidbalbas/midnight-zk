@@ -1,3 +1,4 @@
+mod evaluator;
 mod prover;
 mod utils;
 mod verifier;
