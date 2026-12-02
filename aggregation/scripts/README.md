@@ -1,7 +1,5 @@
 # Accordion vs k-Plonk benchmark
 
-Note: The benchmark pipeline has been co-authored with Claude Opus 5.
-
 `bench_accordion.py` compares two ways of proving `k` instances of the same
 circuit:
 
@@ -138,7 +136,7 @@ region.
   the circuit of one instance while the commitments of the previous one are
   computed. The k-Plonk `prove` calls do not overlap in this way. Set
   `PG_NO_PIPELINE=1` to make the Accordion prover synthesize and commit one
-  after the other as well.
+  after the other as well. This increases the Accordion prover time by about 10-15% in the case of ECDSA, and 6% in the case of SHA.
 - **Verifier**: `ProtogalaxyVerifier::fold` plus the KZG check of the guard it
   returns (Accordion), or one batched verification of the `k` PLONK proofs
   with `batch_verify` (k-Plonk): each proof is parsed and reduced to a KZG
