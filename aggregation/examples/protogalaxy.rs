@@ -17,9 +17,10 @@
 //! ## Circuit size
 //!
 //! Step 5 of the folding prover materialises `ext_len` copies of the whole
-//! prover trace, where `ext_len ≈ NB_FOLDED · (degree − 1)`. Memory therefore
-//! grows linearly in the folding width, and at width 32 it is roughly 16× what
-//! a single standard proof needs. `N_SHA` in `circuits/sha_multi.rs` controls
+//! prover trace, where `ext_len` is the smallest multiple of `NB_FOLDED` above
+//! `d · (NB_FOLDED − 1) − NB_FOLDED` and `d` is the degree of the PLONK
+//! numerator in the folded variables (see `folding_extended_len`). Memory therefore
+//! grows linearly in the folding width. `N_SHA` in `circuits/sha_multi.rs` controls
 //! the circuit size and hence how large a width fits in RAM.
 //!
 //! ## SRS
@@ -32,18 +33,21 @@
 #[path = "circuits/sha_multi.rs"]
 mod sha_multi;
 
-use std::{env, time::Instant};
+use std::{
+    env,
+    time::{Duration, Instant},
+};
 
 use midnight_circuits::hash::poseidon::PoseidonState;
 use midnight_curves::Bls12;
 use midnight_proofs::{
     circuit::Value,
-    plonk::protogalaxy::{ProtogalaxyProver, ProtogalaxyVerifier},
+    plonk::protogalaxy::{folding_extended_len, ProtogalaxyProver, ProtogalaxyVerifier},
     poly::{commitment::Guard, kzg::params::ParamsKZG},
     transcript::{CircuitTranscript, Transcript},
 };
 use midnight_zk_stdlib::{
-    cost_model, optimal_k, prove, setup_pk, setup_vk, verify, MidnightCircuit, MidnightPK,
+    batch_verify, cost_model, optimal_k, prove, setup_pk, setup_vk, MidnightCircuit, MidnightPK,
     MidnightVK, Relation,
 };
 use rand::rngs::OsRng;
@@ -59,7 +63,8 @@ fn env_usize(key: &str, default: usize) -> usize {
 }
 
 /// Proves `n` independent instances of the same circuit with the standard PLONK
-/// prover — no folding — and reports the total and the per-proof cost.
+/// prover — no folding — and reports the total and the per-proof cost, then
+/// the cost of verifying the `n` proofs together.
 ///
 /// The loop is deliberately sequential: `prove` is already internally parallel
 /// across all cores, exactly as `fold` is, so `total / n` is the per-proof
@@ -108,17 +113,35 @@ fn plonk_bench(
     eprintln!("[PLONK] proof size                   {} B", proofs[0].len());
 
     // Verify everything, so the timings stand for genuinely valid proofs.
+    let instances: Vec<_> = pairs.iter().map(|(instance, _)| *instance).collect();
+    let vt = plonk_aggregated_verify(srs, vk, &instances, &proofs);
+    eprintln!("[PLONK {n}× aggregated verify]        {vt:>8.2?}");
+}
+
+/// Verifies `proofs` together, as one aggregated check, and returns the time
+/// that took.
+///
+/// Every proof is parsed and reduced to a KZG check; the checks are combined
+/// with a random linear combination and settled by a single pairing check.
+fn plonk_aggregated_verify(
+    srs: &ParamsKZG<Bls12>,
+    vk: &MidnightVK,
+    instances: &[[u8; 32]],
+    proofs: &[Vec<u8>],
+) -> Duration {
     let params_verifier = srs.verifier_params();
+    let vks = vec![vk.clone(); proofs.len()];
+    let public_inputs: Vec<Vec<F>> = instances
+        .iter()
+        .map(|instance| {
+            ShaPreimageCircuit::format_instance(instance).expect("format_instance failed")
+        })
+        .collect();
+
     let t = Instant::now();
-    for ((instance, _), proof) in pairs.iter().zip(proofs.iter()) {
-        verify::<ShaPreimageCircuit, PoseidonState<F>>(&params_verifier, vk, instance, None, proof)
-            .expect("PLONK verify failed");
-    }
-    let vt = t.elapsed();
-    eprintln!(
-        "[PLONK {n}× verify] TOTAL            {vt:>8.2?}   per proof {:>8.2?}",
-        vt / n as u32
-    );
+    batch_verify::<PoseidonState<F>>(&params_verifier, &vks, &public_inputs, proofs)
+        .expect("PLONK aggregated verification failed");
+    t.elapsed()
 }
 
 /// Folds `NB` instances and reports the timings.
@@ -190,25 +213,16 @@ fn fold_once<const NB: usize>(
             t.elapsed()
         );
 
-        let t = Instant::now();
-        let params_verifier = srs.verifier_params();
-        for ((instance, _), proof) in pairs.iter().zip(proofs.iter()) {
-            verify::<ShaPreimageCircuit, PoseidonState<F>>(
-                &params_verifier,
-                vk,
-                instance,
-                None,
-                proof,
-            )
-            .expect("PLONK verify failed");
-        }
-        eprintln!("[PLONK {NB}× verify]                   {:>8.2?}", t.elapsed());
+        let instances: Vec<_> = pairs.iter().map(|(instance, _)| *instance).collect();
+        let vt = plonk_aggregated_verify(srs, vk, &instances, &proofs);
+        eprintln!("[PLONK {NB}× aggregated verify]        {vt:>8.2?}");
     }
 
     // ── Fold ──────────────────────────────────────────────────────────────────
     let t = Instant::now();
     let mut prover_transcript = CircuitTranscript::<PoseidonState<F>>::init();
-    ProtogalaxyProver::<_, _, NB>::fold(
+    // One trace proof per instance, plus the folding proof in the transcript.
+    let trace_proofs = ProtogalaxyProver::<_, _, NB>::fold(
         srs,
         pk.pk().clone(),
         circuits,
@@ -222,15 +236,20 @@ fn fold_once<const NB: usize>(
     let proof_bytes = prover_transcript.finalize();
     eprintln!(
         "[protogalaxy] FOLD TOTAL             {fold_time:>8.2?}   proof size: {} B",
-        proof_bytes.len()
+        proof_bytes.len() + trace_proofs.iter().map(Vec::len).sum::<usize>()
     );
 
     // ── Verify the fold ───────────────────────────────────────────────────────
     let t = Instant::now();
     let mut verifier_transcript =
         CircuitTranscript::<PoseidonState<F>>::init_from_bytes(&proof_bytes);
-    let guard = ProtogalaxyVerifier::<_, _, NB>::fold(vk.vk(), &instances_ref, &mut verifier_transcript)
-        .expect("Protogalaxy folding verifier failed");
+    let guard = ProtogalaxyVerifier::<_, _, NB>::fold(
+        vk.vk(),
+        &instances_ref,
+        &trace_proofs,
+        &mut verifier_transcript,
+    )
+    .expect("Protogalaxy folding verifier failed");
     let fold_verify_time = t.elapsed();
 
     let params_verifier = srs.verifier_params();
@@ -285,8 +304,8 @@ fn main() {
         return;
     }
 
-    // ext_len of the dk-domain: next power of two >= NB * (degree - 1).
-    let ext_len_of = |nb: usize| (nb * (degree - 1)).next_power_of_two().max(nb);
+    // Number of points the folding prover evaluates the numerator on.
+    let ext_len_of = |nb: usize| folding_extended_len(vk.vk().cs(), nb);
 
     for w in widths {
         let ext_len = ext_len_of(w);

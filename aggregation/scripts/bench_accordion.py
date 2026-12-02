@@ -429,8 +429,10 @@ def render_markdown(results):
         "k independent PLONK proofs, one after another (k-Plonk). Includes circuit "
         "synthesis; excludes key generation and instance sampling.",
         "- **Verifier**: fold verifier + KZG check of the accumulator (Accordion), or "
-        "k independent PLONK verifications (k-Plonk).",
-        "- **Proof size**: the folding proof, or all k PLONK proofs together.",
+        "one batched verification of the k PLONK proofs, ending in a single "
+        "pairing check (k-Plonk).",
+        "- **Proof size**: the k trace proofs plus the folding proof (Accordion), or "
+        "all k PLONK proofs together (k-Plonk).",
         "- **Max memory**: peak resident set size of the prover process during proving "
         + (
             "(includes the SRS and keys held in memory; setup transients excluded)."
@@ -531,8 +533,9 @@ def write_outputs(out_dir, results):
 
 def parse_args():
     p = argparse.ArgumentParser(
-        description="Benchmark Accordion (Protogalaxy k-folding) against k independent "
-        "PLONK proofs, and render one comparison table per circuit.",
+        description="Benchmark Accordion (Protogalaxy k-folding) against batched PLONK "
+        "(k independent proofs, verified as one batch), and render one comparison "
+        "table per circuit.",
     )
     p.add_argument("--circuits", type=csv_list(str), default=list(CIRCUITS),
                    help="comma-separated subset of: " + ", ".join(CIRCUITS) + " (default: all)")

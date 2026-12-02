@@ -6,8 +6,10 @@
 //!   verification (fold verifier + KZG check of the returned guard). The fold
 //!   is one-shot: it ends with a corrected PLONK proof of the folded instance,
 //!   so verification covers all `k` instances.
-//! - `plonk`: `k` independent PLONK proofs of `k` fresh instances, then `k`
-//!   independent verifications.
+//! - `plonk`: `k` independent PLONK proofs of `k` fresh instances, then one
+//!   aggregated verification of the `k` proofs (`batch_verify`): every proof is
+//!   parsed on its own, the resulting KZG checks are combined with a random
+//!   linear combination, and a single pairing check settles all of them.
 //!
 //! One process benchmarks one circuit: it runs the setup (SRS, keys) once, then
 //! each requested `scheme:k` configuration in turn, `reps` times each. It
@@ -38,8 +40,14 @@
 //!   kernel's high-water mark is reset, so neither setup transients nor earlier
 //!   configurations count, while the SRS and keys held in memory do. On other
 //!   platforms this falls back to the peak over the whole process.
-//! - verifier: wall-clock time of the verification described above.
-//! - proof size: bytes of the folding proof (resp. of the `k` PLONK proofs).
+//! - verifier: wall-clock time of the verification described above. The
+//!   public inputs are formatted beforehand for both schemes. Both verifiers
+//!   read the `k` instances in parallel, across all cores: the aggregated
+//!   PLONK verifier parses the `k` proofs, the fold verifier the `k` trace
+//!   proofs. Memory freed by the prover is returned to the OS before the span
+//!   starts, so that the allocator does not do it during the verifier.
+//! - proof size: bytes of the `k` trace proofs plus the folding proof (resp.
+//!   of the `k` PLONK proofs).
 //!
 //! Both schemes use the Poseidon transcript, i.e. the one an in-circuit
 //! verifier would need.
@@ -73,7 +81,7 @@ use midnight_proofs::{
     transcript::{CircuitTranscript, Transcript},
 };
 use midnight_zk_stdlib::{
-    cost_model, optimal_k, prove, setup_pk, setup_vk, verify, MidnightCircuit, MidnightPK,
+    batch_verify, cost_model, optimal_k, prove, setup_pk, setup_vk, MidnightCircuit, MidnightPK,
     MidnightVK, Relation,
 };
 use rand::rngs::OsRng;
@@ -184,6 +192,17 @@ fn measure_prover<T>(f: impl FnOnce() -> T) -> (T, Duration, Duration, u64) {
     (out, wall, cpu, usage::peak_rss())
 }
 
+/// Starts the verifier span.
+///
+/// The heap memory the prover has just freed is first handed back to the OS.
+/// Otherwise the allocator may do so in the middle of the verifier, on one of
+/// its own `free` calls, and the verifier is billed for returning gigabytes of
+/// prover memory: a few tens of milliseconds, on some repetitions only.
+fn start_verifier_span() -> Instant {
+    usage::release_free_memory();
+    Instant::now()
+}
+
 /// Everything set up once per process and shared by all repetitions.
 struct Ctx<'a, R: Relation> {
     relation: &'a R,
@@ -231,9 +250,11 @@ where
     let pk = ctx.pk.pk().clone();
     let params_verifier = ctx.srs.verifier_params();
 
-    let (proof, prover, prover_cpu, peak_rss) = measure_prover(|| {
+    // The proof is made of one trace proof per instance plus the folding
+    // proof.
+    let ((trace_proofs, proof), prover, prover_cpu, peak_rss) = measure_prover(|| {
         let mut transcript = CircuitTranscript::<H>::init();
-        ProtogalaxyProver::<_, _, NB>::fold(
+        let trace_proofs = ProtogalaxyProver::<_, _, NB>::fold(
             &ctx.srs,
             pk,
             circuits,
@@ -242,13 +263,18 @@ where
             &mut transcript,
         )
         .expect("Protogalaxy folding prover failed");
-        transcript.finalize()
+        (trace_proofs, transcript.finalize())
     });
 
-    let t = Instant::now();
+    let t = start_verifier_span();
     let mut transcript = CircuitTranscript::<H>::init_from_bytes(&proof);
-    let guard = ProtogalaxyVerifier::<_, _, NB>::fold(ctx.vk.vk(), &instances_ref, &mut transcript)
-        .expect("Protogalaxy folding verifier failed");
+    let guard = ProtogalaxyVerifier::<_, _, NB>::fold(
+        ctx.vk.vk(),
+        &instances_ref,
+        &trace_proofs,
+        &mut transcript,
+    )
+    .expect("Protogalaxy folding verifier failed");
     guard
         .verify(&params_verifier)
         .expect("Protogalaxy accumulator verification failed");
@@ -259,15 +285,19 @@ where
         prover_cpu,
         peak_rss,
         verifier,
-        proof_bytes: proof.len(),
+        proof_bytes: proof.len() + trace_proofs.iter().map(Vec::len).sum::<usize>(),
     }
 }
 
-/// `k` independent PLONK proofs of `k` fresh instances, and their
+/// `k` independent PLONK proofs of `k` fresh instances, and their aggregated
 /// verification.
 ///
-/// The loop is deliberately sequential: `prove` is already internally parallel
-/// across all cores, exactly as `fold` is.
+/// The proving loop is deliberately sequential: `prove` is already internally
+/// parallel across all cores, exactly as `fold` is.
+///
+/// The `k` proofs are verified together with `batch_verify`: each proof is
+/// reduced to a KZG check, the `k` checks are combined with powers of a
+/// challenge, and one pairing check is run for the whole batch.
 fn plonk_once<R: Relation>(ctx: &Ctx<R>, k: usize) -> Measurement
 where
     R::Error: Debug,
@@ -286,11 +316,17 @@ where
             .collect::<Vec<_>>()
     });
 
-    let t = Instant::now();
-    for (instance, proof) in instances.iter().zip(proofs.iter()) {
-        verify::<R, H>(&params_verifier, &ctx.vk, instance, None, proof)
-            .expect("PLONK verify failed");
-    }
+    // Like the instances of the fold, the verifier inputs are laid out before
+    // the timed region.
+    let vks = vec![ctx.vk.clone(); k];
+    let public_inputs: Vec<Vec<F>> = instances
+        .iter()
+        .map(|instance| R::format_instance(instance).expect("format_instance failed"))
+        .collect();
+
+    let t = start_verifier_span();
+    batch_verify::<H>(&params_verifier, &vks, &public_inputs, &proofs)
+        .expect("PLONK aggregated verification failed");
     let verifier = t.elapsed();
 
     Measurement {

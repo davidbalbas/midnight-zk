@@ -14,15 +14,15 @@ use crate::{
     plonk::{
         linearization::prover::compute_linearization_poly,
         protogalaxy::utils::{
-            batch_traces_fft, eval_lagrange_on_beta, fold_traces, FoldingLogupTrace,
-            FoldingProverTrace,
+            batch_traces_fft, eval_lagrange_on_beta, fold_traces, FoldingDomain,
+            FoldingLogupTrace, FoldingProverTrace,
         },
         prover::compute_raw_trace,
         traces::ProverTrace,
     },
     poly::{
-        commitment::PolynomialCommitmentScheme, Coeff, EvaluationDomain, ExtendedLagrangeCoeff,
-        LagrangeCoeff, Polynomial, PolynomialLabel, ProverQuery,
+        commitment::PolynomialCommitmentScheme, Coeff, EvaluationDomain, LagrangeCoeff,
+        Polynomial, PolynomialLabel, ProverQuery,
     },
     transcript::{Hashable, Sampleable, Transcript},
     utils::arithmetic::eval_polynomial,
@@ -43,9 +43,30 @@ impl<F: WithSmallOrderMulGroup<3>, CS: PolynomialCommitmentScheme<F>, const NB_F
 {
     /// Fold `NB_FOLDED` circuit instances into one accumulator.
     ///
-    /// Each circuit in `circuits` is proved using `compute_trace` and then all
-    /// traces are folded via the protogalaxy protocol. A final corrected plonk
-    /// proof is written to `transcript`.
+    /// The PLONK trace of each circuit in `circuits` is computed with
+    /// `compute_raw_trace` and then all traces are folded via the protogalaxy
+    /// protocol.
+    ///
+    /// # Proof and transcripts
+    ///
+    /// The proof has `NB_FOLDED + 1` parts:
+    ///
+    /// - one *trace proof* per instance, returned by this function. It holds
+    ///   the commitments of that instance's PLONK trace, and is produced on a
+    ///   transcript of its own, initialised with `T::init()`: the challenges of
+    ///   an instance are derived from the verifying key, its public inputs and
+    ///   its commitments only, as in a standalone PLONK proof.
+    /// - the *folding proof*, written to `transcript`: the folding messages and
+    ///   the final corrected PLONK proof of the folded instance.
+    ///
+    /// The folding transcript absorbs the verifying key and then one digest per
+    /// trace transcript (a challenge squeezed once that trace is complete), in
+    /// order, before any folding challenge is drawn. The folding challenges
+    /// therefore depend on every instance and every trace commitment.
+    ///
+    /// Keeping the traces on independent transcripts is what lets the verifier
+    /// read them in parallel: on a single transcript, hashing the commitments
+    /// of all instances is one sequential chain.
     pub fn fold<C, T>(
         params: &CS::Parameters,
         pk: ProvingKey<F, CS>,
@@ -53,7 +74,7 @@ impl<F: WithSmallOrderMulGroup<3>, CS: PolynomialCommitmentScheme<F>, const NB_F
         instances: &[&[&[F]]],
         mut rng: impl CryptoRng + RngCore,
         transcript: &mut T,
-    ) -> Result<(), Error>
+    ) -> Result<Vec<Vec<u8>>, Error>
     where
         C: Circuit<F>,
         T: Transcript,
@@ -72,20 +93,26 @@ impl<F: WithSmallOrderMulGroup<3>, CS: PolynomialCommitmentScheme<F>, const NB_F
         let domain = pk.vk.get_domain();
 
         // ── Step 1: compute k standard PLONK traces (advice stays Lagrange) ──
+        // Each on its own transcript; see the documentation of this function.
         let t0 = Instant::now();
+        let mut trace_proofs: Vec<Vec<u8>> = Vec::with_capacity(NB_FOLDED);
+        let mut trace_digests: Vec<F> = Vec::with_capacity(NB_FOLDED);
         let folding_traces: Vec<FoldingProverTrace<F>> = circuits
             .into_iter()
             .zip(instances.iter())
             .map(|(circuit, inst)| -> Result<FoldingProverTrace<F>, Error> {
+                let mut trace_transcript = T::init();
                 let raw = compute_raw_trace(
                     params,
                     &pk,
                     &circuit,
                     #[cfg(feature = "committed-instances")] 0,
                     inst,
-                    transcript,
+                    &mut trace_transcript,
                     &mut rng,
                 )?;
+                trace_digests.push(trace_transcript.squeeze_challenge());
+                trace_proofs.push(trace_transcript.finalize());
                 // Bring every auxiliary polynomial into Lagrange form once, here,
                 // rather than once per extended evaluation point inside step 6.
                 let to_lag = |q: Polynomial<F, Coeff>| domain.coeff_to_lagrange(q);
@@ -113,6 +140,11 @@ impl<F: WithSmallOrderMulGroup<3>, CS: PolynomialCommitmentScheme<F>, const NB_F
         eprintln!("[protogalaxy] step1 compute_traces:     {:>8.2?}", t0.elapsed());
 
         // ── Step 2: protogalaxy challenges ────────────────────────────────────
+        // Bind the folding transcript to the circuit and to the k traces.
+        pk.vk.hash_into(transcript)?;
+        for digest in trace_digests.iter() {
+            transcript.common(digest)?;
+        }
         let beta_pg: F = transcript.squeeze_challenge();
 
         // ── Step 3: precompute Lagrange-form proving-key data ─────────────────
@@ -129,8 +161,10 @@ impl<F: WithSmallOrderMulGroup<3>, CS: PolynomialCommitmentScheme<F>, const NB_F
         let beta_coeffs = eval_lagrange_on_beta(domain, &beta_pg);
 
         // ── Step 4: set up the dk-domain ──────────────────────────────────────
-        let folding_degree = pk.vk.cs.degree() as u32;
-        let dk_domain = EvaluationDomain::new(folding_degree, NB_FOLDED.trailing_zeros());
+        // The instances are interpolated over a domain H of size NB_FOLDED, and
+        // G is evaluated on just enough cosets of H to recover the quotient K
+        // exactly in step 7.
+        let dk_domain = FoldingDomain::new(&pk.vk.cs, NB_FOLDED);
 
         // ── Step 5: batch traces over dk-domain ───────────────────────────────
         let t1 = Instant::now();
@@ -189,14 +223,8 @@ impl<F: WithSmallOrderMulGroup<3>, CS: PolynomialCommitmentScheme<F>, const NB_F
 
         // ── Step 7: compute K = G / Z_dk and commit ───────────────────────────
         let t3 = Instant::now();
-        let g_ext: Polynomial<F, ExtendedLagrangeCoeff> = Polynomial {
-            values: g_poly,
-            _marker: PhantomData,
-        };
-        let k_ext = dk_domain.divide_by_vanishing_poly(g_ext);
-        let k_coeff_vals = dk_domain.extended_to_coeff(k_ext);
         let k_poly: Polynomial<F, Coeff> = Polynomial {
-            values: k_coeff_vals,
+            values: dk_domain.quotient_coeffs(g_poly),
             _marker: PhantomData,
         };
 
@@ -230,13 +258,21 @@ impl<F: WithSmallOrderMulGroup<3>, CS: PolynomialCommitmentScheme<F>, const NB_F
         let error_terms = nu_folded.values;
         eprintln!("[protogalaxy] step8-9 fold+nu_folded:   {:>8.2?}", t4.elapsed());
 
-        // k_at_gamma = E(beta_pg) / Z_dk(gamma).
-        // degree(K) may exceed ext_len for large NB_FOLDED, making eval_polynomial
-        // on the IFFT'd k_poly aliased.  Since E(beta_pg) = G(gamma) = K(gamma)*Z_dk(gamma)
-        // and we know E exactly, we derive K(gamma) from E instead.
-        let z_dk_at_gamma = gamma.pow([dk_domain.n]) - F::ONE;
+        // K(gamma) is the evaluation of the *committed* polynomial: it is opened
+        // at gamma in the final multi-open, so the verifier checks this value
+        // against the commitment sent in step 7.
+        let k_at_gamma = eval_polynomial(&k_poly.values, gamma);
+
+        // Sanity check of the folding identity E(beta_pg) = G(gamma) =
+        // Z_dk(gamma) * K(gamma), which the verifier enforces. It can only fail
+        // if the committed K is not the true quotient G / Z_dk, i.e. if the
+        // dk-domain has too few points for its degree.
+        let z_dk_at_gamma = dk_domain.vanishing_at(gamma);
         let e_at_beta_pg: F = error_terms.iter().zip(beta_coeffs.iter()).map(|(e, b)| *e * b).sum();
-        let k_at_gamma = e_at_beta_pg * z_dk_at_gamma.invert().expect("Z_dk(gamma) must be nonzero");
+        assert!(
+            e_at_beta_pg == z_dk_at_gamma * k_at_gamma,
+            "protogalaxy: E(beta) != Z(gamma) * K(gamma); the committed K is aliased"
+        );
         transcript.write(&k_at_gamma)?;
 
         // ── Step 10: commit to error polynomial ───────────────────────────────
@@ -255,10 +291,10 @@ impl<F: WithSmallOrderMulGroup<3>, CS: PolynomialCommitmentScheme<F>, const NB_F
         let t6 = Instant::now();
         let folded_trace = into_prover_trace(domain, folded);
         let result = finalise_folded_proof(
-            params, &pk, folded_trace, beta_pg, error_coeff, transcript,
+            params, &pk, folded_trace, beta_pg, error_coeff, gamma, k_poly, transcript,
         );
         eprintln!("[protogalaxy] step11 finalise_proof:    {:>8.2?}", t6.elapsed());
-        result
+        result.map(|()| trace_proofs)
     }
 }
 
@@ -436,7 +472,9 @@ fn into_prover_trace<F: PrimeField + WithSmallOrderMulGroup<3>>(
 }
 
 /// Finalise the protogalaxy proof: same as `finalise_proof` but subtracts the
-/// error polynomial from `nu` before dividing, and adds extra PCS queries.
+/// error polynomial from `nu` before dividing, and adds extra PCS queries: the
+/// error polynomial at `x` and `beta_pg`, and the folding quotient `K` at
+/// `folding_gamma`.
 #[allow(clippy::too_many_arguments)]
 fn finalise_folded_proof<F, CS, T>(
     params: &CS::Parameters,
@@ -444,6 +482,8 @@ fn finalise_folded_proof<F, CS, T>(
     trace: ProverTrace<F>,
     beta_pg: F,
     error_coeff: Polynomial<F, Coeff>,
+    folding_gamma: F,
+    k_poly: Polynomial<F, Coeff>,
     transcript: &mut T,
 ) -> Result<(), Error>
 where
@@ -543,6 +583,8 @@ where
     // Extra queries for the error polynomial.
     queries.push(ProverQuery::new(x, &error_coeff));
     queries.push(ProverQuery::new(beta_pg, &error_coeff));
+    // Opening of the folding quotient K at the folding challenge.
+    queries.push(ProverQuery::new(folding_gamma, &k_poly));
 
     CS::multi_open(params, &queries, transcript).map_err(|_| Error::ConstraintSystemFailure)
 }

@@ -6,8 +6,16 @@ Note: The benchmark pipeline has been co-authored with Claude Opus 5.
 circuit:
 
 - **Accordion**: a single Accordion fold of the `k` instances (one-shot: the
-  fold ends with a corrected PLONK proof of the folded instance).
-- **k-Plonk**: `k` independent PLONK proofs, generated one after another.
+  fold ends with a corrected PLONK proof of the folded instance). The proof is
+  made of `k` trace proofs, one per instance, and one folding proof.
+- **k-Plonk**: batched PLONK. The `k` instances are proved independently,
+  giving `k` PLONK proofs, and the verifier checks the `k` proofs as one
+  batch.
+
+The PLONK baseline is batched, not `k` separate verifications: the verifier
+reduces the `k` proofs to a single pairing check and parses them in parallel.
+Only verification is batched. The prover still produces `k` separate proofs,
+one after another.
 
 Two circuits are available:
 
@@ -127,10 +135,20 @@ region.
   so the calls are not run concurrently. Circuit synthesis (witness
   generation) is included.
 - **Verifier**: `ProtogalaxyVerifier::fold` plus the KZG check of the guard it
-  returns (Accordion), or `k` sequential `verify` calls (k-Plonk). PLONK proofs
-  are not batch-verified.
-- **Proof size**: the Accordion folding proof, or the total size of the `k`
-  PLONK proofs.
+  returns (Accordion), or one batched verification of the `k` PLONK proofs
+  with `batch_verify` (k-Plonk): each proof is parsed and reduced to a KZG
+  check, the `k` checks are combined with a random linear combination, and a
+  single pairing check settles the whole batch. The `k` proofs are never
+  verified one by one. The public inputs are
+  formatted outside the timed region for both schemes. Both verifiers read
+  their `k` inputs in parallel on all cores: `batch_verify` the `k` PLONK
+  proofs, the Accordion verifier the `k` trace proofs (each instance's trace
+  has a Fiat–Shamir transcript of its own, and the folding transcript absorbs
+  a digest of each). Heap memory freed by the prover is returned to the OS
+  (`malloc_trim`) before the verifier span starts; otherwise the allocator
+  may do it during the verifier and inflate some repetitions.
+- **Proof size**: the Accordion proof (`k` trace proofs plus the folding
+  proof), or the total size of the `k` PLONK proofs.
 - **Max memory**: peak resident set size during the prover span, taken as the
   maximum over repetitions. On Linux, just before proving, freed heap memory is
   handed back to the OS (`malloc_trim`) and the kernel's high-water mark is

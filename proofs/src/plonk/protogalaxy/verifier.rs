@@ -1,21 +1,24 @@
 use std::{hash::Hash, iter};
 
 use ff::{FromUniformBytes, PrimeField, WithSmallOrderMulGroup};
+use rayon::iter::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
 
 use crate::{
     plonk::{
         linearization::verifier::compute_linearization_commitment,
-        logup, partially_evaluate_identities, permutation, trash,
+        logup, partially_evaluate_identities, permutation,
+        protogalaxy::utils::FoldingDomain,
+        trash,
         traces::VerifierTrace,
         verifier::parse_trace,
         Error, VerifyingKey,
     },
     poly::{
         commitment::{Labelable, PolynomialCommitmentScheme},
-        EvaluationDomain, PolynomialLabel, VerifierQuery,
+        PolynomialLabel, VerifierQuery,
     },
     transcript::{read_n, Hashable, Sampleable, Transcript},
-    utils::arithmetic::{compute_inner_product, eval_polynomial},
+    utils::arithmetic::compute_inner_product,
 };
 
 /// A verifier-side folding trace: all polynomial commitments plus challenges.
@@ -66,7 +69,7 @@ fn into_verifier_folding_trace<F: PrimeField, CS: PolynomialCommitmentScheme<F>>
 
 /// Fold a slice of verifier traces via Lagrange combination at `gamma`.
 fn fold_verifier_traces<F, CS>(
-    dk_domain: &EvaluationDomain<F>,
+    dk_domain: &FoldingDomain<F>,
     traces: &[VerifierFoldingTrace<F, CS>],
     gamma: &F,
 ) -> VerifierFoldingTrace<F, CS>
@@ -78,22 +81,17 @@ where
         + std::ops::Mul<F, Output = CS::Commitment>
         + Default,
 {
-    let k = traces.len();
-
-    // Compute L_i(gamma) for each i using Lagrange basis polynomials over dk_domain.
-    let lagrange_at_gamma: Vec<F> = (0..k)
-        .map(|i| {
-            let mut l = dk_domain.empty_lagrange();
-            l[i] = F::ONE;
-            let coeff = dk_domain.lagrange_to_coeff(l);
-            eval_polynomial(&coeff.values, *gamma)
-        })
-        .collect();
+    // L_i(gamma) for each i: the Lagrange basis of the dk-domain at gamma.
+    let lagrange_at_gamma: Vec<F> = dk_domain.lagrange_at(*gamma);
+    assert_eq!(lagrange_at_gamma.len(), traces.len());
 
     // Linear combination of all commitment vectors.
-    let lc_commits = |get: &dyn Fn(&VerifierFoldingTrace<F, CS>) -> Vec<CS::Commitment>| {
-        let first = get(&traces[0]);
-        (0..first.len())
+    //
+    // No group operation happens here: the commitment type is lazy, so scaling
+    // and adding only record the terms of the combination. All of them end up
+    // in the single multi-scalar multiplication of the final pairing check.
+    let lc_commits = |get: &dyn Fn(&VerifierFoldingTrace<F, CS>) -> &[CS::Commitment]| {
+        (0..get(&traces[0]).len())
             .map(|j| {
                 traces
                     .iter()
@@ -105,11 +103,11 @@ where
             .collect::<Vec<_>>()
     };
 
-    let advice_commitments = lc_commits(&|t| t.advice_commitments.clone());
-    let lookup_mult_commitments = lc_commits(&|t| t.lookup_mult_commitments.clone());
-    let lookup_agg_commitments = lc_commits(&|t| t.lookup_agg_commitments.clone());
-    let trash_commitments = lc_commits(&|t| t.trash_commitments.clone());
-    let perm_commitments = lc_commits(&|t| t.perm_commitments.clone());
+    let advice_commitments = lc_commits(&|t| &t.advice_commitments);
+    let lookup_mult_commitments = lc_commits(&|t| &t.lookup_mult_commitments);
+    let lookup_agg_commitments = lc_commits(&|t| &t.lookup_agg_commitments);
+    let trash_commitments = lc_commits(&|t| &t.trash_commitments);
+    let perm_commitments = lc_commits(&|t| &t.perm_commitments);
 
     // Helper commitments: each lookup may have multiple helpers.
     let lookup_helper_commitments: Vec<Vec<CS::Commitment>> = if traces[0]
@@ -205,9 +203,17 @@ impl<F: WithSmallOrderMulGroup<3>, CS: PolynomialCommitmentScheme<F>, const NB_F
     ProtogalaxyVerifier<F, CS, NB_FOLDED>
 {
     /// Verify a protogalaxy folded proof, returning a `VerificationGuard`.
+    ///
+    /// `trace_proofs` are the `NB_FOLDED` trace proofs returned by
+    /// `ProtogalaxyProver::fold`, one per instance and in the same order as
+    /// `instances`; `transcript` holds the folding proof. See the prover for
+    /// how the two kinds of transcript are tied together.
+    ///
+    /// The trace proofs are independent of each other and are read in parallel.
     pub fn fold<T>(
         vk: &VerifyingKey<F, CS>,
         instances: &[&[&[F]]],
+        trace_proofs: &[Vec<u8>],
         transcript: &mut T,
     ) -> Result<CS::VerificationGuard, Error>
     where
@@ -226,40 +232,50 @@ impl<F: WithSmallOrderMulGroup<3>, CS: PolynomialCommitmentScheme<F>, const NB_F
     {
         assert_eq!(instances.len(), NB_FOLDED);
         assert!(NB_FOLDED.is_power_of_two());
+        if trace_proofs.len() != NB_FOLDED {
+            return Err(Error::InvalidInstances);
+        }
 
-        let domain = vk.get_domain();
-        let folding_degree = vk.cs.degree() as u32;
-        let dk_domain = EvaluationDomain::new(folding_degree, NB_FOLDED.trailing_zeros());
+        let dk_domain = FoldingDomain::new(&vk.cs, NB_FOLDED);
 
         // ── Step 1: parse k standard PLONK verifier traces ───────────────────
-        let verifier_traces: Vec<VerifierTrace<F, CS>> = instances
-            .iter()
-            .map(|inst| parse_trace(
-                vk,
-                #[cfg(feature = "committed-instances")] &[],
-                inst,
-                transcript,
-            ))
-            .collect::<Result<Vec<_>, _>>()?;
+        // Each trace lives on a transcript of its own, so this is where the
+        // bulk of the verifier's work (decoding the commitments and hashing
+        // them) is spread over all cores.
+        let parsed: Vec<(VerifierFoldingTrace<F, CS>, F)> = instances
+            .par_iter()
+            .zip(trace_proofs.par_iter())
+            .map(|(inst, trace_proof)| {
+                let mut trace_transcript = T::init_from_bytes(trace_proof);
+                let trace = parse_trace(
+                    vk,
+                    #[cfg(feature = "committed-instances")] &[],
+                    inst,
+                    &mut trace_transcript,
+                )?;
+                // The digest of the trace transcript, through which the folding
+                // transcript depends on everything this trace contains.
+                let digest: F = trace_transcript.squeeze_challenge();
+                trace_transcript.assert_empty().map_err(|_| Error::Opening)?;
 
-        let folding_traces: Vec<VerifierFoldingTrace<F, CS>> = verifier_traces
-            .into_iter()
-            .zip(instances.iter())
-            .map(|(trace, inst)| {
                 let instance_polys: Vec<Vec<F>> = inst.iter().map(|col| col.to_vec()).collect();
-                into_verifier_folding_trace(trace, instance_polys)
+                Ok((into_verifier_folding_trace(trace, instance_polys), digest))
             })
-            .collect();
+            .collect::<Result<Vec<_>, Error>>()?;
+        let (folding_traces, trace_digests): (Vec<_>, Vec<F>) = parsed.into_iter().unzip();
 
         // ── Step 2: protogalaxy challenges ────────────────────────────────────
+        // Bind the folding transcript to the circuit and to the k traces.
+        vk.hash_into(transcript)?;
+        for digest in trace_digests.iter() {
+            transcript.common(digest)?;
+        }
         let beta_pg: F = transcript.squeeze_challenge();
-        let _k_commitment: CS::Commitment = transcript.read()?;
+        let k_commitment: CS::Commitment = transcript.read()?;
         let folding_gamma: F = transcript.squeeze_challenge();
+        // Claimed K(gamma); checked against `k_commitment` in the final
+        // multi-open (see `verify_folded`).
         let k_at_gamma: F = transcript.read()?;
-
-        // Compute error term from K(gamma) * Z_dk(gamma).
-        let z_dk_at_gamma = folding_gamma.pow([dk_domain.n]) - F::ONE;
-        let _error_term = z_dk_at_gamma * k_at_gamma;
 
         // ── Step 3: fold verifier traces ──────────────────────────────────────
         let folded =
@@ -276,6 +292,7 @@ impl<F: WithSmallOrderMulGroup<3>, CS: PolynomialCommitmentScheme<F>, const NB_F
             error_commitment,
             &dk_domain,
             folding_gamma,
+            k_commitment,
             k_at_gamma,
             transcript,
         )
@@ -289,8 +306,9 @@ fn verify_folded<F, CS, T>(
     folded: &VerifierFoldingTrace<F, CS>,
     beta_pg: F,
     error_commitment: CS::Commitment,
-    dk_domain: &EvaluationDomain<F>,
+    dk_domain: &FoldingDomain<F>,
     folding_gamma: F,
+    k_commitment: CS::Commitment,
     k_at_gamma: F,
     transcript: &mut T,
 ) -> Result<CS::VerificationGuard, Error>
@@ -426,11 +444,16 @@ where
 
     // ── Build verifier queries (must match compute_queries order in prover) ───
     // Order: advice, perm-products, lookups, trash, fixed, perm-sigmas, lin,
-    //        error@x, error@beta_pg.
-    let e_at_beta_pg = folding_gamma.pow([dk_domain.n]) - F::ONE;
-    let e_at_beta_pg = e_at_beta_pg * k_at_gamma;
+    //        error@x, error@beta_pg, K@folding_gamma.
+    //
+    // The folding identity is E(beta_pg) = G(gamma) = Z_dk(gamma) * K(gamma):
+    // K(gamma) is opened against the commitment to K, and the product is the
+    // claimed evaluation of the error polynomial at beta_pg.
+    let z_dk_at_gamma = dk_domain.vanishing_at(folding_gamma);
+    let e_at_beta_pg = z_dk_at_gamma * k_at_gamma;
     let error_commitment =
         error_commitment.label(PolynomialLabel::Custom("protogalaxy_error".into()));
+    let k_commitment = k_commitment.label(PolynomialLabel::Custom("protogalaxy_K".into()));
     let queries: Vec<VerifierQuery<F, CS>> = iter::empty()
         .chain(
             vk.cs
@@ -466,6 +489,7 @@ where
         .chain(iter::once(VerifierQuery::new(x, &lin_com.0, lin_com.1)))
         .chain(iter::once(VerifierQuery::new(x, &error_commitment, error_at_x)))
         .chain(iter::once(VerifierQuery::new(beta_pg, &error_commitment, e_at_beta_pg)))
+        .chain(iter::once(VerifierQuery::new(folding_gamma, &k_commitment, k_at_gamma)))
         .collect();
 
     CS::multi_prepare(&queries, transcript).map_err(|_| Error::Opening)
